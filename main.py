@@ -227,6 +227,10 @@ if _HAS_TOOLS:
                             "缺省空字符串"
                         ),
                     },
+                    "done": {
+                        "type": "boolean",
+                        "description": "是否已完成；缺省 false（未完成）",
+                    },
                 },
                 "required": ["title", "start"],
             }
@@ -385,6 +389,10 @@ if _HAS_TOOLS:
                         "enum": list(COLOR_CHOICES),
                         "description": "便签主颜色；缺省 blue",
                     },
+                    "done": {
+                        "type": "boolean",
+                        "description": "创建即为已完成；缺省 false（未完成）",
+                    },
                 },
                 "required": ["title"],
             }
@@ -458,6 +466,34 @@ if _HAS_TOOLS:
             return self.plugin.tool_update_goal(**kwargs)
 
     @pyd_dataclass
+    class MarkDoneTool(FunctionTool[AstrAgentContext]):
+        """Mark an event or a note as done / not done by id."""
+
+        name: str = "mark_done"
+        description: str = (
+            "标记完成/取消完成——日程或便签通用：传 list_events / list_goals 拿到的 id 即可，"
+            "不必先查类型。done 缺省 true=标记完成，false=取消完成。"
+            "这是专门的完成状态工具；写操作，调用前先向用户复述并确认。"
+        )
+        parameters: dict = Field(
+            default_factory=lambda: {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "日程或便签 id（来自 list_events / list_goals）"},
+                    "done": {
+                        "type": "boolean",
+                        "description": "true=标记完成，false=取消完成；缺省 true",
+                    },
+                },
+                "required": ["id"],
+            }
+        )
+        plugin: Any = None
+
+        async def call(self, context: ContextWrapper[AstrAgentContext], **kwargs) -> ToolExecResult:
+            return self.plugin.tool_mark_done(**kwargs)
+
+    @pyd_dataclass
     class UpdateEventTool(FunctionTool[AstrAgentContext]):
         """Update an existing event after user confirmation."""
 
@@ -491,6 +527,7 @@ if _HAS_TOOLS:
                     "note": {"type": "string", "description": "备注"},
                     "color": {"type": "string", "enum": list(COLOR_CHOICES), "description": "颜色分组"},
                     "owner": {"type": "string", "description": "归属人（人名）；清空传空字符串"},
+                    "done": {"type": "boolean", "description": "标记完成 true / 取消完成 false"},
                 },
                 "required": ["id"],
             }
@@ -2105,13 +2142,27 @@ class CalendarPlugin(Star):
                     )
             if "kind" in fields:
                 new_kind = fields["kind"]
-                if new_kind == "big" and self._goal_has_children(goal_id):
-                    raise ValueError("大便签下还有小便签，先移出小便签")
-                if new_kind == "small" and goal.get("parent_id") and not (
-                    payload.get("parent_id") is not None
-                    or "parent_id" in payload
-                ):
-                    pass  # parent unchanged → stays a child row
+                old_kind = goal.get("kind")
+                if new_kind != old_kind:
+                    # 大便签降为小便签：子便签无法继续挂在小便签下，
+                    # 自动脱离为独立小便签并重新排布，保证保存不被阻断。
+                    if new_kind == "small" and self._goal_has_children(goal_id):
+                        for g in self._goals_items:
+                            if g.get("parent_id") == goal_id:
+                                g["parent_id"] = None
+                                g["kind"] = "small"
+                                g["order"] = self._next_goal_order(
+                                    None, exclude=g["id"]
+                                )
+                                g["x"] = int(goal.get("x") or 0) + 40
+                                g["y"] = int(goal.get("y") or 0) + 270
+                                g["updated_at"] = dt_str(dt.datetime.now())
+                    # 子便签升为大便签：自动脱离父级，成为独立大便签。
+                    if new_kind == "big" and goal.get("parent_id"):
+                        goal["parent_id"] = None
+                        goal["order"] = self._next_goal_order(
+                            None, exclude=goal_id
+                        )
                 goal["kind"] = new_kind
             for key in (
                 "title",
@@ -2491,6 +2542,142 @@ class CalendarPlugin(Star):
             }
         )
 
+    # ── AI 对话本地文件读取（受限） ──────────────────────────────
+    AI_FILE_TEXT_EXTS = {
+        ".txt", ".md", ".csv", ".tsv", ".json", ".log", ".ini", ".yml", ".yaml",
+    }
+    AI_FILE_XLSX_EXTS = {".xlsx", ".xlsm"}
+    AI_FILE_XLS_EXTS = {".xls"}
+    AI_FILE_MAX_BYTES = 512 * 1024
+    AI_FILE_MAX_LINES = 2000
+
+    @staticmethod
+    def _ai_file_roots() -> list:
+        home = Path.home()
+        return [home / "Downloads", home / "Documents", home / "Desktop"]
+
+    def _ai_read_local_file(self, text: str) -> tuple[str, str]:
+        """识别消息中的本地文件路径并受限读取。
+
+        白名单 = 下载/文档/桌面；文本类直读（utf-8/gb18030/utf-16）；
+        xls/xlsx 解析为制表符表格文本；≤512KB 且 ≤2000 行（直接读，不询问）。
+        返回 (错误提示, 文件文本)，二者只给其一；没有路径则都为空。
+        """
+        cands: list[str] = []
+        cands += re.findall(r'"([^"\n]+)"', text)
+        cands += re.findall(r"'([^'\n]+)'", text)
+        cands += re.findall(r"([A-Za-z]:[\\/][^\s\"'，,。;；]+)", text)
+        path_s = None
+        for c in cands:
+            c = c.strip()
+            if re.match(r"^[A-Za-z]:[\\/]", c) or c.startswith("\\\\"):
+                path_s = c
+                break
+        if not path_s:
+            return "", ""
+        p = Path(os.path.expandvars(path_s))
+        try:
+            rp = p.resolve()
+        except Exception:
+            rp = p
+        ok = False
+        for r in self._ai_file_roots():
+            if not r.exists():
+                continue
+            try:
+                rr = r.resolve()
+            except Exception:
+                rr = r
+            if str(rp).lower() == str(rr).lower() or str(rp).lower().startswith(
+                str(rr).lower() + os.sep
+            ):
+                ok = True
+                break
+        if not ok:
+            return f"路径不在允许目录（仅支持 下载/文档/桌面）：{p}", ""
+        if not p.is_file():
+            return f"文件不存在：{p}", ""
+        size = p.stat().st_size
+        if size > self.AI_FILE_MAX_BYTES:
+            return f"文件过大（{size // 1024} KB，上限 512 KB）：{p.name}", ""
+        ext = p.suffix.lower()
+        try:
+            if ext in self.AI_FILE_TEXT_EXTS:
+                raw = p.read_bytes()
+                body = None
+                for enc in ("utf-8-sig", "utf-8", "gb18030", "utf-16"):
+                    try:
+                        body = raw.decode(enc)
+                        break
+                    except Exception:
+                        continue
+                if body is None:
+                    body = raw.decode("utf-8", "replace")
+                return "", "\n".join(
+                    body.splitlines()[: self.AI_FILE_MAX_LINES]
+                )
+            if ext in self.AI_FILE_XLSX_EXTS or ext in self.AI_FILE_XLS_EXTS:
+                return self._ai_read_excel(p, ext)
+            return f"暂不支持的格式 {ext}（支持 txt/md/csv/json 与 xls/xlsx）", ""
+        except Exception as exc:
+            return f"读取失败：{exc}", ""
+
+    def _ai_read_excel(self, p: Path, ext: str) -> tuple[str, str]:
+        """xlsx/xls → 制表符分隔表格文本（每 sheet ≤500 行、总计 ≤2000 行）。
+
+        教务系统常导出「伪装成 .xls 的 HTML 表」，解析失败时兜底抽取 <td> 文本。
+        """
+        lines: list[str] = []
+        try:
+            if ext in self.AI_FILE_XLSX_EXTS:
+                import openpyxl
+
+                wb = openpyxl.load_workbook(str(p), read_only=True, data_only=True)
+                try:
+                    for ws in wb.worksheets[:5]:
+                        lines.append(f"# Sheet: {ws.title}")
+                        for i, row in enumerate(ws.iter_rows(values_only=True)):
+                            if i >= 500:
+                                break
+                            cells = ["" if c is None else str(c) for c in row]
+                            if any(str(c).strip() for c in cells):
+                                lines.append("\t".join(cells))
+                            if len(lines) >= self.AI_FILE_MAX_LINES:
+                                break
+                        if len(lines) >= self.AI_FILE_MAX_LINES:
+                            break
+                finally:
+                    wb.close()
+            else:
+                import xlrd
+
+                wb = xlrd.open_workbook(str(p))
+                for ws in wb.sheets()[:5]:
+                    lines.append(f"# Sheet: {ws.name}")
+                    for i in range(min(ws.nrows, 500)):
+                        cells = [str(ws.cell_value(i, c)) for c in range(ws.ncols)]
+                        if any(c.strip() for c in cells):
+                            lines.append("\t".join(cells))
+                        if len(lines) >= self.AI_FILE_MAX_LINES:
+                            break
+                    if len(lines) >= self.AI_FILE_MAX_LINES:
+                        break
+        except Exception:
+            lines = []
+        if not lines:
+            # HTML 伪装的 .xls 兜底：抽取表格单元格文本
+            head = p.read_bytes()[:200000].decode("utf-8", "replace")
+            if "<table" in head.lower():
+                txt = re.sub(r"<[^>]+>", "\t", head)
+                lines = [
+                    l.strip().replace("\t\t", "\t")
+                    for l in txt.splitlines()
+                    if l.strip()
+                ]
+        if not lines:
+            return "", "文件无法解析（可能是加密或不支持的格式）"
+        return "", "\n".join(lines[: self.AI_FILE_MAX_LINES])
+
     # ── AI dialog ─────────────────────────────────────────────────────────
 
     async def _api_ai(self):
@@ -2527,6 +2714,17 @@ class CalendarPlugin(Star):
             .replace("{tz}", self._tz)
             .replace("{wd}", _weekday_cn(now.weekday()))
         )
+        # 消息里出现本地文件路径 → 受限读取并注入（下载/文档/桌面，512KB/2000行）
+        file_err, file_text = self._ai_read_local_file(text)
+        if file_text:
+            sys_prompt += (
+                "\n\n【用户指定的本地文件内容】（已按白名单读取注入：仅 下载/文档/桌面，"
+                "≤512KB/≤2000行，xls/xlsx 已转为表格文本）\n"
+                + file_text
+                + "\n请解析其内容并按用户要求使用；如内容被截断，告知用户上限。"
+            )
+        elif file_err:
+            sys_prompt += f"\n\n【文件读取】{file_err} —— 请向用户说明原因。"
         try:
             resp = await prov.text_chat(contexts=contexts, system_prompt=sys_prompt)
         except Exception as exc:
@@ -2674,6 +2872,7 @@ class CalendarPlugin(Star):
             AddGoalTool(plugin=self),
             ListGoalsTool(plugin=self),
             UpdateGoalTool(plugin=self),
+            MarkDoneTool(plugin=self),
             UpdateEventTool(plugin=self),
             DeleteEventTool(plugin=self),
         ]
@@ -2776,7 +2975,8 @@ class CalendarPlugin(Star):
                     else f" ·{rep_out}重复·无终止"
                 )
             rows.append(
-                f"[{ev['id']}] {span} {ev['title']}{rp}"
+                ("✓ " if ev.get("done") else "○ ")
+                + f"[{ev['id']}] {span} {ev['title']}{rp}"
                 + (f" ·@{ev['owner']}" if ev.get("owner") else "")
             )
         if kwargs.get("query"):
@@ -2892,6 +3092,8 @@ class CalendarPlugin(Star):
                 payload[key] = str(kwargs[key])
         if kwargs.get("tags") is not None:
             payload["tags"] = kwargs.get("tags")
+        if kwargs.get("done") is not None:
+            payload["done"] = bool(kwargs["done"])
         if parent_id:
             payload["parent_id"] = parent_id
         try:
@@ -2903,7 +3105,8 @@ class CalendarPlugin(Star):
         when = ""
         if goal.get("start"):
             when = f"，{goal['start']} → {goal.get('end') or goal['start']}"
-        return f"已创建{kind}「{goal['title']}」（{tags}{when}，id {goal['id']}）。"
+        state = "已完成" if goal.get("done") else "未完成"
+        return f"已创建{kind}「{goal['title']}」（{state}，{tags}{when}，id {goal['id']}）。"
 
     def tool_list_goals(self, **kwargs) -> str:
         data = self.goals_payload(
@@ -2962,6 +3165,31 @@ class CalendarPlugin(Star):
             return f"修改失败：{exc}"
         state = "已完成" if goal.get("done") else "未完成"
         return f"已更新便签「{goal['title']}」（{state}，id {goal['id']}）。"
+
+    def tool_mark_done(self, **kwargs) -> str:
+        item_id = str(kwargs.get("id") or "").strip()
+        if not item_id:
+            return "标记失败：缺少 id（先用 list_events / list_goals 查询）。"
+        done = kwargs.get("done")
+        done = True if done is None else bool(done)
+        state = "已完成" if done else "未完成"
+        with self._lock:
+            goal = self._find_goal(self._goals_items, item_id)
+        if goal is not None:
+            try:
+                g = self.update_goal(item_id, {"done": done})
+            except (ValueError, TypeError) as exc:
+                return f"标记失败：{exc}"
+            return f"已将便签「{g['title']}」标记为{state}（id={g['id']}）。"
+        with self._lock:
+            ev = self._find_event(item_id)
+        if ev is not None:
+            try:
+                e = self.update_event(item_id, {"done": done})
+            except (ValueError, TypeError) as exc:
+                return f"标记失败：{exc}"
+            return f"已将日程「{e['title']}」标记为{state}（id={e['id']}）。"
+        return "标记失败：没找到该 id。请先用 list_events / list_goals 查询。"
 
     def tool_update_event(self, **kwargs) -> str:
         event_id = str(kwargs.pop("id", "") or "")
